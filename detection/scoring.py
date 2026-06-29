@@ -1,71 +1,84 @@
-"""Confidence scoring: combine the two signals into one calibrated number.
+"""Ensemble confidence scoring: combine N signals into one calibrated number.
 
-Design decisions (the why is in the README):
+The ensemble (see README "Ensemble detection"):
 
-1. Both signals produce p_ai in [0, 1]. We combine them with a weighted
-   average, trusting the LLM more (0.65) than stylometry (0.35) because the
-   LLM reasons holistically while stylometry is a noisier proxy.
+  signal       weight   property measured
+  llm          0.50     semantic / holistic (Groq)
+  stylometry   0.25     structural rhythm (sentence variance, contractions)
+  lexical      0.25     vocabulary and phraseology (cliches, connectives)
 
-2. Disagreement shrink. When the two signals conflict, the combined score is
-   pulled toward 0.5 (more uncertain). Conflicting evidence should lower
-   confidence, not average into false certainty.
+Weighting and conflict resolution:
 
-3. Asymmetric thresholds. Calling a human's work "AI" is the costly error on
-   a writing platform, so we require strong evidence (ai_likelihood >= 0.75)
-   to say "likely AI," clear evidence (<= 0.35) to say "likely human," and
-   leave a wide "uncertain" band in between that defaults to the benefit of
-   the doubt.
+1. Weighted vote. ai_likelihood starts as the weighted mean of every available
+   signal's p_ai, weights renormalized over whichever signals returned a value.
+   The LLM carries the most weight because it reasons about meaning; the two
+   heuristics split the rest.
 
-4. confidence = max(ai_likelihood, 1 - ai_likelihood): how far the evidence
-   sits from a coin flip. Range [0.5, 1.0]. A 0.51 result is barely better
-   than a guess and lands in "uncertain"; a 0.95 is decisive. This is the
-   field that makes the label vary by certainty rather than flipping at 0.5.
+2. Conflict resolution by spread. `spread` is the gap between the highest and
+   lowest signal. When signals conflict, agreement (1 - spread) is low and the
+   combined score is pulled toward 0.5, so a 0.9/0.1 split does not average into
+   a confident-looking 0.5 but instead reports honest uncertainty.
 
-5. Fallback. If the LLM signal is unavailable, we score on stylometry alone
-   and shrink toward 0.5 by a fixed factor, because one structural signal is
-   weak evidence on its own.
+3. Evidence volume. Fewer available signals means a smaller availability factor,
+   which shrinks the score further toward 0.5. One signal alone can never reach
+   high confidence.
+
+4. Asymmetric thresholds. ai_likelihood >= 0.75 -> likely_ai (strong evidence
+   required to accuse), <= 0.35 -> likely_human, else uncertain. Falsely calling
+   a human "AI" is the costly error, so the bar to accuse is high and the
+   uncertain band is wide.
+
+5. confidence = max(ai_likelihood, 1 - ai_likelihood): distance from a coin
+   flip, range 0.5 to 1.0. This is what makes the label vary by certainty.
 """
 
-W_LLM = 0.65
-W_STY = 0.35
+DEFAULT_WEIGHTS = {"llm": 0.50, "stylometry": 0.25, "lexical": 0.25}
 
 AI_THRESHOLD = 0.75
 HUMAN_THRESHOLD = 0.35
 
-SOLO_SIGNAL_SHRINK = 0.6  # applied when only stylometry is available
+AVAILABILITY_FACTOR = {0: 0.0, 1: 0.6, 2: 0.92, 3: 1.0}
 
 
-def _shrink_toward_half(p: float, factor: float) -> float:
-    return 0.5 + (p - 0.5) * factor
+def _availability_factor(n: int) -> float:
+    return AVAILABILITY_FACTOR.get(n, 1.0)
 
 
-def combine(llm: dict, sty: dict) -> dict:
-    """Return the combined assessment dict."""
-    llm_p = llm.get("p_ai")
-    sty_p = sty.get("p_ai")
-    signals_used = []
+def combine(signals: dict, weights: dict = None) -> dict:
+    """Combine a dict of signal results into one assessment.
+
+    `signals` maps a signal name to its result dict ({p_ai, available, ...}).
+    `weights` overrides DEFAULT_WEIGHTS (used by the multi-modal path).
+    """
+    weights = weights or DEFAULT_WEIGHTS
+    available = {
+        name: res
+        for name, res in signals.items()
+        if res.get("available") and res.get("p_ai") is not None
+    }
     notes = []
+    signals_used = list(available.keys())
 
-    if llm.get("available") and sty.get("available"):
-        signals_used = ["llm", "stylometry"]
-        raw = W_LLM * llm_p + W_STY * sty_p
-        agreement = 1.0 - abs(llm_p - sty_p)  # 1 = identical, 0 = opposite
-        shrink = 0.6 + 0.4 * agreement  # disagreement pulls toward 0.5
-        ai_likelihood = _shrink_toward_half(raw, shrink)
-        if agreement < 0.5:
-            notes.append("signals disagree; score pulled toward uncertain")
-    elif sty.get("available"):
-        signals_used = ["stylometry"]
-        ai_likelihood = _shrink_toward_half(sty_p, SOLO_SIGNAL_SHRINK)
-        notes.append("LLM signal unavailable; stylometry only, low confidence")
-    elif llm.get("available"):
-        signals_used = ["llm"]
-        ai_likelihood = _shrink_toward_half(llm_p, SOLO_SIGNAL_SHRINK)
-        notes.append("stylometry unavailable; LLM only")
-    else:
-        signals_used = []
+    if not available:
         ai_likelihood = 0.5
         notes.append("no signals available")
+    else:
+        total_w = sum(weights.get(n, 0.25) for n in available)
+        weighted_mean = sum(
+            weights.get(n, 0.25) * res["p_ai"] for n, res in available.items()
+        ) / total_w
+
+        ps = [res["p_ai"] for res in available.values()]
+        spread = max(ps) - min(ps)
+        agreement = 1.0 - spread  # 1 = signals identical, 0 = fully opposed
+        af = _availability_factor(len(available))
+        shrink = af * (0.6 + 0.4 * agreement)
+        ai_likelihood = 0.5 + (weighted_mean - 0.5) * shrink
+
+        if spread >= 0.5:
+            notes.append("signals conflict sharply; confidence reduced")
+        if len(available) < 3:
+            notes.append(f"{len(available)} of 3 signals available")
 
     ai_likelihood = max(0.0, min(1.0, ai_likelihood))
 
@@ -78,13 +91,19 @@ def combine(llm: dict, sty: dict) -> dict:
 
     confidence = max(ai_likelihood, 1.0 - ai_likelihood)
 
+    # Per-signal scores for the response and audit log.
+    per_signal = {n: res.get("p_ai") for n, res in signals.items()}
+
+    collected_notes = list(notes)
+    for res in available.values():
+        collected_notes.extend(res.get("notes", []))
+
     return {
         "attribution": attribution,
         "ai_likelihood": round(ai_likelihood, 3),
         "confidence": round(confidence, 3),
-        "llm_score": round(llm_p, 3) if llm_p is not None else None,
-        "stylometry_score": round(sty_p, 3) if sty_p is not None else None,
+        "signal_scores": {k: (round(v, 3) if v is not None else None)
+                          for k, v in per_signal.items()},
         "signals_used": signals_used,
-        "notes": notes + sty.get("notes", []),
-        "llm_reasoning": llm.get("reasoning"),
+        "notes": collected_notes,
     }

@@ -61,6 +61,15 @@ def init_db():
                 appeal_reasoning TEXT,
                 label_text       TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS certificates (
+                certificate_id TEXT PRIMARY KEY,
+                content_id     TEXT NOT NULL,
+                creator_id     TEXT,
+                method         TEXT NOT NULL,
+                evidence       TEXT,
+                issued_at      TEXT NOT NULL
+            );
             """
         )
 
@@ -145,3 +154,67 @@ def recent_audit(limit: int = 50):
                 pass
         out.append(d)
     return out
+
+
+def save_certificate(record: dict):
+    with _conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO certificates
+                (certificate_id, content_id, creator_id, method, evidence, issued_at)
+            VALUES (:certificate_id, :content_id, :creator_id, :method, :evidence, :issued_at)
+            """,
+            record,
+        )
+
+
+def get_certificate(content_id: str):
+    with _conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM certificates WHERE content_id = ? ORDER BY issued_at DESC LIMIT 1",
+            (content_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def analytics() -> dict:
+    """Aggregate metrics for the dashboard (computed live from the tables)."""
+    with _conn() as conn:
+        total = conn.execute("SELECT COUNT(*) AS c FROM content").fetchone()["c"]
+        verdict_rows = conn.execute(
+            "SELECT attribution, COUNT(*) AS c FROM content GROUP BY attribution"
+        ).fetchall()
+        appeals = conn.execute(
+            "SELECT COUNT(*) AS c FROM audit_log WHERE event_type = 'appeal'"
+        ).fetchone()["c"]
+        certs = conn.execute("SELECT COUNT(*) AS c FROM certificates").fetchone()["c"]
+        avg_conf_row = conn.execute(
+            "SELECT AVG(confidence) AS a FROM content"
+        ).fetchone()
+        avg_conf = avg_conf_row["a"] if avg_conf_row["a"] is not None else 0.0
+
+    verdicts = {r["attribution"]: r["c"] for r in verdict_rows}
+    ai_n = verdicts.get("likely_ai", 0)
+    human_n = verdicts.get("likely_human", 0)
+    uncertain_n = verdicts.get("uncertain", 0)
+
+    def ratio(n):
+        return round(n / total, 3) if total else 0.0
+
+    return {
+        "total_submissions": total,
+        "verdict_counts": {
+            "likely_ai": ai_n,
+            "uncertain": uncertain_n,
+            "likely_human": human_n,
+        },
+        "ai_vs_human_ratio": {
+            "ai_share": ratio(ai_n),
+            "human_share": ratio(human_n),
+            "uncertain_share": ratio(uncertain_n),
+        },
+        "appeal_rate": round(appeals / total, 3) if total else 0.0,
+        "appeals_filed": appeals,
+        "certificates_issued": certs,
+        "average_confidence": round(avg_conf, 3),
+    }

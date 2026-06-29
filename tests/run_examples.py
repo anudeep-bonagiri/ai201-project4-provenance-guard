@@ -1,11 +1,11 @@
-"""Exercise the detection pipeline on labelled sample inputs.
+"""Exercise the ensemble on labelled sample inputs.
 
 Run from the repo root:  python tests/run_examples.py
 
-With GROQ_API_KEY set, this uses the full two-signal pipeline. Without it,
-the LLM signal reports unavailable and you see the stylometry-only fallback
-(scores shrink toward 0.5 and confidence is lower, by design). Use the
-printed numbers to populate the confidence-scoring examples in the README.
+With GROQ_API_KEY set, this uses all three signals. Without it, the LLM signal
+reports unavailable and you see the two pure-Python signals (stylometry +
+lexical). Use the printed numbers to populate the confidence-scoring examples in
+the README.
 """
 
 import os
@@ -42,23 +42,35 @@ SAMPLES = [
 ]
 
 
+def fmt(v):
+    return "n/a" if v is None else f"{v:.2f}"
+
+
 def main():
-    key_state = "set" if os.environ.get("GROQ_API_KEY") else "NOT set (fallback mode)"
+    key_state = "set" if os.environ.get("GROQ_API_KEY") else "NOT set (2-signal mode)"
     print(f"GROQ_API_KEY: {key_state}\n")
     print(f"{'label':<30} {'truth':<6} {'attribution':<14} {'ai_like':<8} "
-          f"{'conf':<6} {'llm':<6} {'sty':<6}")
-    print("-" * 84)
+          f"{'conf':<6} {'llm':<5} {'sty':<5} {'lex':<5}")
+    print("-" * 90)
     for name, truth, text in SAMPLES:
         r = detection.classify(text)
-        llm = "n/a" if r["llm_score"] is None else f"{r['llm_score']:.2f}"
+        s = r["signal_scores"]
         print(f"{name:<30} {truth:<6} {r['attribution']:<14} "
               f"{r['ai_likelihood']:<8.3f} {r['confidence']:<6.2f} "
-              f"{llm:<6} {r['stylometry_score']:<6.2f}")
+              f"{fmt(s.get('llm')):<5} {fmt(s.get('stylometry')):<5} "
+              f"{fmt(s.get('lexical')):<5}")
     print()
-    # Show one full label so you can eyeball the reader-facing text.
-    sample = detection.classify(SAMPLES[0][2])
-    print("Example label for the clearly-AI sample:")
-    print(" ", sample["label"]["text"])
+    print("Example label (clearly-AI sample):")
+    print(" ", detection.classify(SAMPLES[0][2])["label"]["text"])
+
+    print("\nMulti-modal example (image metadata, generator field):")
+    img = detection.classify(
+        content_type="image",
+        caption="A serene mountain lake at sunrise.",
+        metadata={"generator": "Midjourney v6", "prompt": "serene mountain lake"},
+    )
+    print(f"  attribution={img['attribution']} ai_like={img['ai_likelihood']} "
+          f"conf={img['confidence']} scores={img['signal_scores']}")
 
 
 if __name__ == "__main__":
